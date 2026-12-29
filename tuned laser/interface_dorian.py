@@ -63,17 +63,20 @@ class Worker_signal_laser(QObject):
     progress = pyqtSignal(list)
 
 class Worker_laser(QThread):
-    signal = Worker_signal_laser()
 
     def __init__(self, arroyo):
         super(Worker_laser, self).__init__()
-        self.trigger = True
+        self.signal = Worker_signal_laser()
+        self.stop_event = threading.Event()
         self.arroyo = arroyo
 
+    def stop(self):
+        """ Stops the loop in run() and waits until the thread has ended """
+        self.stop_event.set()
+        self.wait()
+
     def run(self):
-        self.trigger = True
-        while self.trigger:
-            time.sleep(0.5)
+        while not self.stop_event.wait(0.5):
             self.signal.progress.emit([self.arroyo.read_output_Las(),
                                       self.arroyo.read_output_voltage(),self.arroyo.read_output_Photodiod_Current(), self.arroyo.read_temp(),
                                       self.arroyo.read_current()])
@@ -153,9 +156,12 @@ class MyWindow(QMainWindow, QWidget):
         reply = QMessageBox.question(self, 'Window Close', 'Are you sur you want to close the window ? ',
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
-            TECpak586.set_output(0)
-            TECpak586.set_output_las(0)
-            TECpak586.close()
+            if TECpak586 is not None:
+                scene = self.centralWidget()
+                scene.switch_output(TECpak586.set_output_las, 0)
+                scene.switch_output(TECpak586.set_output, 0)
+                scene.stop_laser_worker()
+                TECpak586.close()
             if POWERMETER is not None:
                 POWERMETER.close()
             event.accept()
@@ -170,6 +176,10 @@ class MyScene(QWidget, QGraphicsScene):
         self.Worker = None
         self.laser_TEC_status = "OFF"
         self.laser_current_status = "OFF"
+        self.laser_worker = None
+        self.laser_on_timer = QTimer(self)
+        self.laser_on_timer.setSingleShot(True)
+        self.laser_on_timer.timeout.connect(self.check_laser_on)
         self.launched = "OFF"
         if not os.path.exists("Name.txt"):
             open("Name.txt", "w+")
@@ -293,7 +303,7 @@ class MyScene(QWidget, QGraphicsScene):
         self.Worker.signal.progress.disconnect(self.Progress)
         self.Worker.quit()
         if not self.mywidgetspectro2.radiobutton.isChecked():
-            self.change_laser_current_status()
+            self.switch_laser_off()
             TECpak586.set_las(self.mywidgetlaser_current.MinValue.value())
 
 
@@ -427,23 +437,74 @@ class MyScene(QWidget, QGraphicsScene):
         TECpak586.set_temp(current_value)
         self.mywidgetlaser_TEC.UpdateTemp()
 
-    def change_laser_TEC_status(self):
-        if self.laser_TEC_status == "ON":
-            TECpak586.set_output(0)
-            self.laser_TEC_status = "OFF"
-            self.mywidgetlaser_TEC.button_ON_OFF.setIcon(QIcon('led-red-on.png'))
-            self.laser_worker.progress.disconnect(self.change_settings)
-            self.laser_worker.quit()
-        else:
-            self.laser_TEC_status = "ON"
-            TECpak586.set_output(1)
-            self.laser_worker = Worker_laser(TECpak586)
-            self.laser_worker.signal.progress.connect(self.change_settings)
-            self.laser_worker.start()
-            self.mywidgetlaser_TEC.button_ON_OFF.setIcon(QIcon('green-led-on.png'))
+    def warn(self, text):
+        QMessageBox.warning(self, "Laser controller", text)
 
-        print("Laser TEC status %s" % TECpak586.read_temp())
-    def change_settings(self,list):
+    def switch_output(self, set_output, value):
+        """ Switches the TEC or laser output on (1) or off (0).
+            Returns True only if the controller confirms the new state """
+        try:
+            return set_output(value)
+        except Exception as error:
+            print("Controller error: %s" % error)
+            return False
+
+    def show_TEC_status(self, status):
+        self.laser_TEC_status = status
+        self.mywidgetlaser_TEC.button_ON_OFF.setIcon(QIcon('green-led-on.png' if status == "ON" else 'led-red-on.png'))
+        self.update_laser_worker()
+
+    def show_laser_status(self, status):
+        self.laser_current_status = status
+        self.mywidgetlaser_current.button_ON_OFF.setIcon(QIcon('green-led-on.png' if status == "ON" else 'led-red-on.png'))
+        self.update_laser_worker()
+
+    def update_laser_worker(self):
+        """ Live readings: one single thread while the TEC or the laser is on, none otherwise """
+        if "ON" in (self.laser_TEC_status, self.laser_current_status):
+            if self.laser_worker is None:
+                self.laser_worker = Worker_laser(TECpak586)
+                self.laser_worker.signal.progress.connect(self.change_settings)
+                self.laser_worker.start()
+        else:
+            self.stop_laser_worker()
+
+    def stop_laser_worker(self):
+        if self.laser_worker is not None:
+            self.laser_worker.stop()
+            self.laser_worker = None
+            self.show_readings(["-"] * 5)
+
+    def change_laser_TEC_status(self):
+        if TECpak586 is None:
+            self.warn("The laser controller is not connected. Connect it and restart the program.")
+        elif self.laser_TEC_status == "ON":
+            if self.switch_output(TECpak586.set_output, 0):
+                self.show_TEC_status("OFF")
+                self.refresh_laser_status()
+            else:
+                self.warn("The controller did not confirm that the TEC is off. Click again to retry.")
+        else:
+            if self.switch_output(TECpak586.set_output, 1):
+                self.show_TEC_status("ON")
+            else:
+                self.warn("The controller did not confirm that the TEC is on.")
+
+    def refresh_laser_status(self):
+        """ With its "Off if TEC" setting, the controller switches the laser off together with the TEC """
+        if self.laser_current_status == "ON" and not self.laser_on_timer.isActive():
+            try:
+                if TECpak586.read_output_las_state() == 0:
+                    self.show_laser_status("OFF")
+            except Exception as error:
+                print("Controller error: %s" % error)
+
+    def change_settings(self, list):
+        # A last reading can still arrive just after the thread was stopped
+        if self.laser_worker is not None:
+            self.show_readings(list)
+
+    def show_readings(self, list):
         self.mywidgetlaser_current.current.setText("%s mA" % list[0])
         self.mywidgetlaser_current.voltage.setText("%s V" % list[1])
         self.mywidgetlaser_current.current_PD.setText("%s μA" % list[2])
@@ -451,20 +512,48 @@ class MyScene(QWidget, QGraphicsScene):
         self.mywidgetlaser_TEC.current.setText("%s mA" % list[4])
 
     def change_laser_current_status(self):
-        if self.laser_current_status == "ON":
-            self.laser_current_status = "OFF"
-            self.mywidgetlaser_current.button_ON_OFF.setIcon(QIcon('led-red-on.png'))
-            TECpak586.set_output_las(0)
+        if TECpak586 is None:
+            self.warn("The laser controller is not connected. Connect it and restart the program.")
+        elif self.laser_current_status == "ON":
+            self.switch_laser_off()
         else:
-            if TECpak586.read_output() == 0:
-                Tk().withdraw()
-                messagebox.showerror("message", "Laser Tec has to be ON")
-            else:
-                self.laser_current_status = "ON"
-                self.mywidgetlaser_current.button_ON_OFF.setIcon(QIcon('green-led-on.png'))
-                TECpak586.set_output_las(1)
+            self.switch_laser_on()
 
-        print("Laser current status " + str(TECpak586.read_Las_limit))
+    def switch_laser_off(self):
+        self.laser_on_timer.stop()
+        if self.switch_output(TECpak586.set_output_las, 0):
+            self.show_laser_status("OFF")
+        else:
+            # Keep showing ON, so that the next click sends OFF again
+            self.show_laser_status("ON")
+            self.warn("The controller did not confirm that the laser is off. Click again to retry.")
+
+    def switch_laser_on(self):
+        try:
+            TEC_is_on = TECpak586.read_output()
+        except Exception as error:
+            print("Controller error: %s" % error)
+            self.warn("The controller did not answer, the laser was not switched on. Click again to retry.")
+            return
+        if not TEC_is_on:
+            self.warn("Laser Tec has to be ON")
+            return
+        confirmed = self.switch_output(TECpak586.set_output_las, 1)
+        self.show_laser_status("ON")
+        if not confirmed:
+            # The output may only come on after the controller's "On Delay": check once it is over
+            self.laser_on_timer.start(TECpak586.read_las_on_delay() + 1000)
+
+    def check_laser_on(self):
+        try:
+            laser_is_on = TECpak586.read_output_las_state()
+        except Exception as error:
+            print("Controller error: %s" % error)
+            self.warn("The controller did not answer. The laser may be on.")
+            return
+        if not laser_is_on:
+            self.show_laser_status("OFF")
+            self.warn("The controller did not switch the laser on. Check the interlock and the limits on the controller.")
 
     def save_spectrum(self, reading,M):
         now = datetime.now()

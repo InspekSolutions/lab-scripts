@@ -69,6 +69,7 @@ import serial.tools.list_ports as port_list
 import numpy as np
 from time import sleep
 import re
+import threading
 
 
 class arroyo(object):
@@ -117,17 +118,18 @@ class arroyo(object):
             self.port = options[0]
         else:
             return
+        # Only one thread at a time may talk to the controller (see write_command)
+        self._lock = threading.Lock()
         self.ser = serial.Serial(port =     self.port,
                                  baudrate = 38400,
                                  parity =   serial.PARITY_NONE,
                                  stopbits = serial.STOPBITS_ONE,
                                  bytesize = serial.EIGHTBITS,
-                                 timeout =  0,
-                                 write_timeout = 0)
+                                 timeout =  0.5,
+                                 write_timeout = 1)
         if self.ser.is_open:
             print("\n" + self.port + " has been opened.\n")
-            self.ser.write(b'*IDN? \r\n')
-            sleep(0.1)
+            self.write_command('*IDN? ')
         else:
             print("\nDid not connect to " + self.port + "\n")
         # Store last known set temperature to handle empty responses
@@ -135,12 +137,32 @@ class arroyo(object):
 
 
     def write_command(self,command):
-        """Takes in string type AT command and returns string type response"""
-        response = None
-        self.ser.write(str.encode(command) + b'\r\n')
-        sleep(0.1)
-        response = bytes.decode(self.ser.read(256))
-        return(response)
+        """Takes in string type AT command and returns string type response
+
+        The interface, the live reading thread and the scan thread all use the
+        same serial port. The lock keeps each command together with its own
+        reply, otherwise a thread can pick up the reply meant for another one.
+        Returns an empty string if the controller does not answer a query."""
+        with self._lock:
+            self.ser.reset_input_buffer()
+            self.ser.write(str.encode(command) + b'\r\n')
+            if "?" in command:
+                return(bytes.decode(self._read_reply()))
+            sleep(0.1)
+            return("")
+
+
+    def _read_reply(self):
+        """ Reads one reply line, up to its CR and/or LF or until timeout """
+        reply = b''
+        while True:
+            char = self.ser.read(1)
+            if not char:
+                return(reply)
+            if char not in b'\r\n':
+                reply += char
+            elif reply:
+                return(reply)
 
 
     def beep(self):
@@ -359,10 +381,21 @@ class arroyo(object):
         output = int(self.write_command("TEC:OUT? "))
         return(output)
 
+    def read_output_las_state(self):
+        """ Checks if the laser output is enabled (1) or disabled (0) """
+        return(int(self.write_command("LAS:OUT? ")))
+
+    def read_las_on_delay(self):
+        """ Queries the delay in ms between switching the laser on and the
+            output actually coming on (0 to 30000, factory setting 3000) """
+        try:
+            return(int(self.write_command("LAS:ONDELAY? ")))
+        except:
+            return(3000)
+
     def read_output_Las(self):
-        """ Checks if the output is enabled or disabled
-            returns True for enabled and
-            returns False for disabled """
+        """ Queries the measured laser current and returns a float
+            value in mA """
         try:
              output = float(re.findall("\d+\.\d+",self.write_command("LAS:LDI? "))[0])
         except:
@@ -417,12 +450,12 @@ class arroyo(object):
             return False
 
     def set_output_las(self, value):
-        """ Sets the output of the TEC controller to on or off
-            receiving the value 1 sets the controller output to on
-            receiving the value 0 sets the controller output to off"""
+        """ Sets the output of the laser to on or off
+            receiving the value 1 sets the laser output to on
+            receiving the value 0 sets the laser output to off"""
         self.write_command("LAS:OUT " + str(value))
         sleep(0.1)
-        if value == self.read_output_Las():
+        if value == self.read_output_las_state():
             print("Updated output to: " + str(value))
             return True
         else:
